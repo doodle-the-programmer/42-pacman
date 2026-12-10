@@ -1,0 +1,10 @@
+[project]
+name = "pacman"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "commentjson>=0.9.0",
+    "lark-parser>=0.7.8",
+]
