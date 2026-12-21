@@ -9,10 +9,10 @@ HEIGHT = 1920
 # Empty space between the window edge and maze border, in pixels.
 MARGIN = 40
 # Target render rate. This is a cap; actual FPS depends on the machine.
-FPS = 45
+FPS = 999
 FRAME_DURATION = 1 / FPS
 # Frames per cell at the target FPS. Lower this to make Pacman faster.
-MOVE_FRAMES = 10
+MOVE_FRAMES = 100
 # Keep movement time-based so it stays smooth if actual FPS varies.
 MOVE_DURATION = MOVE_FRAMES / FPS
 # Maze line thickness in pixels.
@@ -30,23 +30,10 @@ DIRECTION_KEYS = {
 # Maze cell wall bits: top=1, right=2, bottom=4, left=8.
 DIRECTION_WALL_BITS = {"north": 1, "east": 2, "south": 4, "west": 8}
 
-# Alternate two images so rendering can overlap native image consumption.
+# Create the MLX connection and window. The maze and moving patch are images.
 m = Mlx()
 mlx_ptr = m.mlx_init()
 win_ptr = m.mlx_new_window(mlx_ptr, WIDTH, HEIGHT, "Testing")
-img_ptrs = [
-    m.mlx_new_image(mlx_ptr, WIDTH, HEIGHT),
-    m.mlx_new_image(mlx_ptr, WIDTH, HEIGHT),
-]
-pixels, bpp, size_line, fmt = m.mlx_get_data_addr(img_ptrs[0])
-image_buffers = [pixels, m.mlx_get_data_addr(img_ptrs[1])[0]]
-
-bytes_per_pixel = max(1, bpp // 8)
-# The image is 32-bit on this MLX build. Keep alpha opaque when clearing it,
-# otherwise transparent pixels can reveal the previous window contents.
-clear_frame = bytearray(len(pixels))
-if bytes_per_pixel == 4:
-    clear_frame[3::4] = b"\xff" * (len(clear_frame) // 4)
 last_frame = time.monotonic()
 
 
@@ -64,6 +51,49 @@ def test_visual(maze: list, r: int, g: int, b: int):
     origin_y = (HEIGHT - maze_height) // 2
     p = Pacman(maze)
 
+    background_img = m.mlx_new_image(mlx_ptr, WIDTH, HEIGHT)
+    background_pixels, bpp, background_stride, fmt = (
+        m.mlx_get_data_addr(background_img)
+    )
+    if bpp != 32 or fmt not in (0, 1):
+        raise RuntimeError(
+            f"Unsupported MLX image format: bpp={bpp}, fmt={fmt}"
+        )
+    bytes_per_pixel = bpp // 8
+
+    # Format 0 is BGRA, while format 1 is ARGB.
+    def color_bytes(red: int, green: int, blue: int) -> bytes:
+        if fmt == 0:
+            return bytes((blue, green, red, 255))
+        return bytes((255, red, green, blue))
+
+    wall_pixel = color_bytes(r, g, b)
+    black_pixel = color_bytes(0, 0, 0)
+    pacman_pixel = color_bytes(0, 255, 0)
+
+    def write_rect(
+        pixels, stride: int, width: int, height: int,
+        x: int, y: int, rect_width: int, rect_height: int, color: bytes,
+    ) -> None:
+        left = max(0, x)
+        top = max(0, y)
+        right = min(width, x + rect_width)
+        bottom = min(height, y + rect_height)
+        if left >= right or top >= bottom:
+            return
+
+        row = color * (right - left)
+        for row_y in range(top, bottom):
+            offset = row_y * stride + left * bytes_per_pixel
+            pixels[offset:offset + len(row)] = row
+
+    # Draw the static maze into one MLX image and present it once.
+    m.mlx_sync(mlx_ptr, m.SYNC_IMAGE_WRITABLE, background_img)
+    background_row = black_pixel * WIDTH
+    for row_y in range(HEIGHT):
+        offset = row_y * background_stride
+        background_pixels[offset:offset + len(background_row)] = background_row
+
     # Keep logical cell endpoints separate from the interpolated draw position.
     move_start = p.coordinates
     move_target = p.coordinates
@@ -74,28 +104,7 @@ def test_visual(maze: list, r: int, g: int, b: int):
     blocked_direction: str | None = None
     fps_frames = 0
     fps_elapsed = 0.0
-    previous_sprites = [None] * len(img_ptrs)
-    buffer_index = 0
-
-    def put_pixel(x: int, y: int, r: int, g: int, b: int, a: int = 255):
-        # Ignore off-screen pixels and write in the image's B, G, R, A order.
-        if x < 0 or y < 0 or x >= WIDTH or y >= HEIGHT:
-            return
-        idx = y * size_line + x * bytes_per_pixel
-        if idx + 2 >= len(pixels):
-            return
-
-        pixels[idx] = b & 0xFF
-        pixels[idx + 1] = g & 0xFF
-        pixels[idx + 2] = r & 0xFF
-        if bytes_per_pixel >= 4 and idx + 3 < len(pixels):
-            pixels[idx + 3] = a & 0xFF
-
-    def draw_rect(x0: int, y0: int, w: int, h: int, r: int, g: int, b: int):
-        # Rectangles are the shared primitive for maze walls and Pacman.
-        for dy in range(h):
-            for dx in range(w):
-                put_pixel(x0 + dx, y0 + dy, r, g, b)
+    previous_sprite: tuple[int, int] | None = None
 
     def draw_maze(maze: list, r, g, b):
         # Draw each wall indicated by its cell's four wall bits.
@@ -104,65 +113,72 @@ def test_visual(maze: list, r: int, g: int, b: int):
                 cell_x = origin_x + x * len_cells_x
                 cell_y = origin_y + y * len_cells_y
                 if col & 8:
-                    draw_rect(cell_x, cell_y, WALL_THICKNESS,
-                              len_cells_y, r, g, b)
+                    write_rect(
+                        background_pixels, background_stride, WIDTH, HEIGHT,
+                        cell_x, cell_y, WALL_THICKNESS, len_cells_y,
+                        wall_pixel,
+                    )
                 if col & 4:
-                    draw_rect(cell_x, cell_y + len_cells_y - WALL_THICKNESS,
-                              len_cells_x, WALL_THICKNESS, r, g, b)
+                    write_rect(
+                        background_pixels, background_stride, WIDTH, HEIGHT,
+                        cell_x, cell_y + len_cells_y - WALL_THICKNESS,
+                        len_cells_x, WALL_THICKNESS, wall_pixel,
+                    )
                 if col & 2:
-                    draw_rect(cell_x + len_cells_x - WALL_THICKNESS, cell_y,
-                              WALL_THICKNESS, len_cells_y, r, g, b)
+                    write_rect(
+                        background_pixels, background_stride, WIDTH, HEIGHT,
+                        cell_x + len_cells_x - WALL_THICKNESS, cell_y,
+                        WALL_THICKNESS, len_cells_y, wall_pixel,
+                    )
                 if col & 1:
-                    draw_rect(cell_x, cell_y, len_cells_x, WALL_THICKNESS,
-                              r, g, b)
+                    write_rect(
+                        background_pixels, background_stride, WIDTH, HEIGHT,
+                        cell_x, cell_y, len_cells_x, WALL_THICKNESS,
+                        wall_pixel,
+                    )
 
         # Always draw a complete outside border, even for an open-edge maze.
-        draw_rect(origin_x, origin_y, maze_width, WALL_THICKNESS, r, g, b)
-        draw_rect(origin_x, origin_y + maze_height - WALL_THICKNESS,
-                  maze_width, WALL_THICKNESS, r, g, b)
-        draw_rect(origin_x, origin_y, WALL_THICKNESS, maze_height, r, g, b)
-        draw_rect(origin_x + maze_width - WALL_THICKNESS, origin_y,
-                  WALL_THICKNESS, maze_height, r, g, b)
+        write_rect(
+            background_pixels, background_stride, WIDTH, HEIGHT,
+            origin_x, origin_y, maze_width, WALL_THICKNESS, wall_pixel,
+        )
+        write_rect(
+            background_pixels, background_stride, WIDTH, HEIGHT,
+            origin_x, origin_y + maze_height - WALL_THICKNESS,
+            maze_width, WALL_THICKNESS, wall_pixel,
+        )
+        write_rect(
+            background_pixels, background_stride, WIDTH, HEIGHT,
+            origin_x, origin_y, WALL_THICKNESS, maze_height, wall_pixel,
+        )
+        write_rect(
+            background_pixels, background_stride, WIDTH, HEIGHT,
+            origin_x + maze_width - WALL_THICKNESS, origin_y,
+            WALL_THICKNESS, maze_height, wall_pixel,
+        )
 
-    # Rasterize the maze once, then seed both buffers with the same background.
-    m.mlx_sync(mlx_ptr, m.SYNC_IMAGE_WRITABLE, img_ptrs[0])
-    pixels[:] = clear_frame
     draw_maze(maze, r, g, b)
-    background_frame = bytes(pixels)
-    m.mlx_sync(mlx_ptr, m.SYNC_IMAGE_WRITABLE, img_ptrs[1])
-    image_buffers[1][:] = background_frame
+    background_frame = bytes(background_pixels)
+    m.mlx_put_image_to_window(mlx_ptr, win_ptr, background_img, 0, 0)
     last_frame = time.monotonic()
 
-    def draw_pacman(grid_x, grid_y, r, g, b):
-        # Center a smaller square in the current, possibly fractional, cell.
-        size = max(1, int(min(len_cells_x, len_cells_y) * PACMAN_SCALE))
-        x = round(origin_x + (grid_x + 0.5) * len_cells_x - size / 2)
-        y = round(origin_y + (grid_y + 0.5) * len_cells_y - size / 2)
-        left = max(0, x)
-        top = max(0, y)
-        right = min(WIDTH, x + size)
-        bottom = min(HEIGHT, y + size)
-        sprite_width = max(0, right - left)
-        sprite_height = max(0, bottom - top)
-
-        if bytes_per_pixel < 3:
-            draw_rect(x, y, size, size, r, g, b)
-        elif sprite_width and sprite_height:
-            color = bytearray(bytes_per_pixel)
-            color[:3] = bytes((b & 0xFF, g & 0xFF, r & 0xFF))
-            if bytes_per_pixel >= 4:
-                color[3] = 255
-            row = bytes(color) * sprite_width
-            row_size = sprite_width * bytes_per_pixel
-            for row_y in range(top, bottom):
-                start = row_y * size_line + left * bytes_per_pixel
-                pixels[start:start + row_size] = row
-
-        return left, top, sprite_width, sprite_height
+    sprite_size = max(1, int(min(len_cells_x, len_cells_y) * PACMAN_SCALE))
+    patch_width = min(WIDTH, len_cells_x + sprite_size)
+    patch_height = min(HEIGHT, len_cells_y + sprite_size)
+    patch_images = [
+        m.mlx_new_image(mlx_ptr, patch_width, patch_height),
+        m.mlx_new_image(mlx_ptr, patch_width, patch_height),
+    ]
+    patch_buffers = [
+        m.mlx_get_data_addr(image)[0] for image in patch_images
+    ]
+    patch_stride = m.mlx_get_data_addr(patch_images[0])[2]
+    patch_index = 0
 
     def frame(param):
-        global last_frame, pixels
-        nonlocal move_start, move_target, move_elapsed, moving, buffer_index
+        global last_frame
+        nonlocal move_start, move_target, move_elapsed, moving, previous_sprite
+        nonlocal patch_index
         nonlocal blocked_direction, next_direction, fps_frames, fps_elapsed
 
         frame_start = time.monotonic()
@@ -197,28 +213,52 @@ def test_visual(maze: list, r: int, g: int, b: int):
                 else:
                     blocked_direction = None
 
-        # Select a buffer and wait only for that image to become writable.
-        image_index = buffer_index
-        image_ptr = img_ptrs[image_index]
-        pixels = image_buffers[image_index]
-        m.mlx_sync(mlx_ptr, m.SYNC_IMAGE_WRITABLE, image_ptr)
-
-        # Restore this buffer's old sprite from the cached maze to prevent
-        # trails.
-        previous_sprite = previous_sprites[image_index]
-        if previous_sprite is not None:
-            sprite_x, sprite_y, sprite_width, sprite_height = previous_sprite
-            for row in range(sprite_y, sprite_y + sprite_height):
-                start = row * size_line + sprite_x * bytes_per_pixel
-                end = start + sprite_width * bytes_per_pixel
-                pixels[start:end] = background_frame[start:end]
         # Interpolate between cell centers for smooth movement at any FPS.
         progress = min(move_elapsed / MOVE_DURATION, 1.0) if moving else 0.0
         grid_x = move_start[0] + (move_target[0] - move_start[0]) * progress
         grid_y = move_start[1] + (move_target[1] - move_start[1]) * progress
-        previous_sprites[image_index] = draw_pacman(grid_x, grid_y, 0, 255, 0)
-        m.mlx_put_image_to_window(mlx_ptr, win_ptr, image_ptr, 0, 0)
-        buffer_index = 1 - image_index
+        sprite_x = round(
+            origin_x + (grid_x + 0.5) * len_cells_x - sprite_size / 2
+        )
+        sprite_y = round(
+            origin_y + (grid_y + 0.5) * len_cells_y - sprite_size / 2
+        )
+
+        # Compose only the rectangle spanning the old and new sprite positions.
+        old_x, old_y = previous_sprite or (sprite_x, sprite_y)
+        union_x = min(old_x, sprite_x)
+        union_y = min(old_y, sprite_y)
+        union_width = max(old_x, sprite_x) + sprite_size - union_x
+        union_height = max(old_y, sprite_y) + sprite_size - union_y
+        patch_x = union_x - (patch_width - union_width) // 2
+        patch_y = union_y - (patch_height - union_height) // 2
+        patch_x = max(0, min(patch_x, WIDTH - patch_width))
+        patch_y = max(0, min(patch_y, HEIGHT - patch_height))
+
+        image_ptr = patch_images[patch_index]
+        patch_pixels = patch_buffers[patch_index]
+        m.mlx_sync(mlx_ptr, m.SYNC_IMAGE_WRITABLE, image_ptr)
+        for row_y in range(patch_height):
+            source = (
+                (patch_y + row_y) * background_stride
+                + patch_x * bytes_per_pixel
+            )
+            target = row_y * patch_stride
+            length = patch_width * bytes_per_pixel
+            patch_pixels[target:target + length] = background_frame[
+                source:source + length
+            ]
+
+        write_rect(
+            patch_pixels, patch_stride, patch_width, patch_height,
+            sprite_x - patch_x, sprite_y - patch_y,
+            sprite_size, sprite_size, pacman_pixel,
+        )
+        m.mlx_put_image_to_window(
+            mlx_ptr, win_ptr, image_ptr, patch_x, patch_y
+        )
+        previous_sprite = (sprite_x, sprite_y)
+        patch_index = 1 - patch_index
 
         # Report actual rendered frames for each elapsed one-second window.
         fps_elapsed += dt
@@ -258,7 +298,8 @@ def test_visual(maze: list, r: int, g: int, b: int):
     m.mlx_loop_hook(mlx_ptr, frame, None)
     m.mlx_loop(mlx_ptr)
     # Release native resources after the loop exits.
-    for image_ptr in img_ptrs:
+    for image_ptr in patch_images:
         m.mlx_destroy_image(mlx_ptr, image_ptr)
+    m.mlx_destroy_image(mlx_ptr, background_img)
     m.mlx_destroy_window(mlx_ptr, win_ptr)
     m.mlx_release(mlx_ptr)
