@@ -30,7 +30,7 @@ def validate_config(loaded: dict | str) -> dict | str:
         ("level_max_time", [int])
         ]
 
-    #TODO: depth check should also check all members of the list
+    # TODO: depth check should also check all members of the list
     for key, types in required:
         for depth, type in enumerate(types):
             value = loaded[key]

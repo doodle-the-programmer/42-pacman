@@ -4,8 +4,8 @@ HEIGHT = 480
 
 class Pacman():
     def __init__(self, maze: list) -> None:
-        x = 5 #len(maze[0]) // 2
-        y = 5 #len(maze) // 2
+        x = 5  # len(maze[0]) // 2
+        y = 5  # len(maze) // 2
         print(x, y)
         self.maze = maze
         self.coordinates = (x, y)
@@ -32,8 +32,12 @@ class Pacman():
                       "north": (0, -1)}
 
         if self.check_wall() is False:
-            self.coordinates = tuple(a + b for a, b in zip(self.coordinates,
-                                                           directions[self.direction]))
+            self.coordinates = tuple(
+                a + b for a, b in zip(
+                    self.coordinates, 
+                    directions[self.direction]
+                    )
+                )
         print(self.coordinates)
 
     def update_direction(self, dir: set) -> None:
